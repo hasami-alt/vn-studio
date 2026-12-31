@@ -340,23 +340,34 @@ export function renderBranchBoard(container, branchName, graph, getFile, callbac
     fitHeight(bodyInput);
 
     let saveTimer = null;
+    const commitCardSave = async () => {
+      if (saveTimer) {
+        clearTimeout(saveTimer);
+        saveTimer = null;
+      }
+      const latestFile = getFile(path);
+      if (!latestFile) return;
+      const latestParsed = parseDocument(latestFile.content, path);
+      latestParsed.meta.title = titleInput.value.trim() || id;
+      if (callbacks.activeProfile) {
+        latestParsed.meta.author = callbacks.activeProfile;
+      }
+      const nextRaw = serializeDocument(latestParsed.meta, bodyInput.value);
+      if (nextRaw === latestFile.content) return;
+      await callbacks.onSaveCard?.(path, nextRaw);
+      if (saveEl) saveEl.textContent = navigator.onLine ? 'ок' : 'офлайн';
+      scheduleArrows();
+    };
     const scheduleSave = () => {
       if (saveEl) saveEl.textContent = '...';
       if (saveTimer) clearTimeout(saveTimer);
-      saveTimer = setTimeout(async () => {
-        const latestFile = getFile(path);
-        if (!latestFile) return;
-        const latestParsed = parseDocument(latestFile.content, path);
-        latestParsed.meta.title = titleInput.value.trim() || id;
-        if (callbacks.activeProfile) {
-          latestParsed.meta.author = callbacks.activeProfile;
-        }
-        const nextRaw = serializeDocument(latestParsed.meta, bodyInput.value);
-        await callbacks.onSaveCard?.(path, nextRaw);
-        if (saveEl) saveEl.textContent = navigator.onLine ? 'ок' : 'офлайн';
-        scheduleArrows();
-      }, 280);
+      saveTimer = setTimeout(commitCardSave, 260);
     };
+    const flushCardOnHide = () => {
+      if (saveTimer) commitCardSave();
+    };
+    window.addEventListener('pagehide', flushCardOnHide);
+    card._flushSave = flushCardOnHide;
 
     titleInput.addEventListener('input', scheduleSave);
     bodyInput.addEventListener('input', () => {
@@ -642,6 +653,12 @@ export function renderBranchBoard(container, branchName, graph, getFile, callbac
       if (rafId) cancelAnimationFrame(rafId);
       if (arrowRafId) cancelAnimationFrame(arrowRafId);
       ro?.disconnect();
+      container.querySelectorAll('.board-card').forEach((c) => {
+        if (c._flushSave) {
+          c._flushSave();
+          window.removeEventListener('pagehide', c._flushSave);
+        }
+      });
       window.removeEventListener('resize', onResize);
       document.removeEventListener('keydown', onKeyDown);
       document.removeEventListener('keyup', onKeyUp);
