@@ -1,5 +1,5 @@
 import { icon } from './icons.js';
-import { PROFILES, store } from './store.js';
+import { IS_STAGING, PROFILES, store } from './store.js';
 import {
   fetchFileContent,
   fetchFileHistory,
@@ -51,6 +51,8 @@ const appState = {
 
 let pushTimer = null;
 let saveDebounceTimer = null;
+let pendingSaveTask = null;
+let retryInterval = null;
 let toastTimer = null;
 let graphInstance = null;
 let boardHandle = null;
@@ -199,7 +201,7 @@ function renderTopbar() {
   const profileObj = PROFILES.find((p) => p.id === activeProfile);
 
   elTopbar.innerHTML = `
-    <div class="topbar-left">${leftHtml}</div>
+    <div class="topbar-left">${leftHtml}${IS_STAGING ? '<span class="staging-pill" title="Тестовый сайт — отдельная локальная база">ТЕСТ</span>' : ''}</div>
     <div class="topbar-right">
       ${appState.activeBranch && !activeFile ? `
         <button type="button" class="btn btn-primary btn-sm" data-play-branch title="Запустить прочитку">
@@ -814,11 +816,15 @@ function renderWorkspace() {
         },
         onChange: (fullContent, onSavedLocally) => {
           if (saveDebounceTimer) clearTimeout(saveDebounceTimer);
-          saveDebounceTimer = setTimeout(async () => {
+          pendingSaveTask = async () => {
+            pendingSaveTask = null;
             await store.saveLocalEdit(file.path, fullContent);
             onSavedLocally?.();
             renderTopbar();
             scheduleAutoPush();
+          };
+          saveDebounceTimer = setTimeout(() => {
+            if (pendingSaveTask) pendingSaveTask();
           }, 250);
         },
         onJumpToScene: (targetId) => {
@@ -1610,87 +1616,103 @@ function openNewItemModal(kind, defaultGroup = 'Старт') {
 }
 
 async function openHistoryModal(file) {
-  if (!store.isGitHubConfigured()) {
-    openModal(
-      'История версий',
-      `
-        <p class="modal-text">Чтобы автоматически хранилась бесконечная история всех старых версий с датой и автором, подключите приватный репозиторий GitHub в настройках.</p>
-        <div class="modal-actions">
-          <button type="button" class="btn" data-cancel>Понятно</button>
-          <button type="button" class="btn btn-primary" data-go-settings>Открыть настройки</button>
-        </div>
-      `,
-      (sheet) => {
-        sheet.querySelector('[data-cancel]').addEventListener('click', closeModal);
-        sheet.querySelector('[data-go-settings]').addEventListener('click', () => {
-          closeModal();
-          openSettingsModal();
-        });
-      }
-    );
-    return;
-  }
+  const localSnaps = await store.getSnapshots(file.path);
 
   openModal(
     'История версий',
-    `<div class="empty-state"><p>Загрузка истории из GitHub...</p></div>`,
+    `<div id="history-root"><p class="modal-text">Загрузка версий...</p></div>`,
     async (sheet) => {
-      const body = sheet.querySelector('.modal-body');
-      try {
-        const commits = await fetchFileHistory(store.settings, file.path);
-        if (!commits.length) {
-          body.innerHTML = `<div class="empty-state"><p>У этого файла пока нет сохранённых версий на GitHub.</p></div>`;
-          return;
-        }
-        body.innerHTML = `
-          <div class="history-list">
-            ${commits.map((c) => `
-              <button type="button" class="history-row" data-commit="${escapeHtml(c.sha)}">
-                <div class="row-main">
-                  <div class="row-title">${escapeHtml(c.message)}</div>
-                  <div class="row-sub">${escapeHtml(c.author)} · ${escapeHtml(formatTime(c.date))}</div>
-                </div>
-                <div class="row-meta"><code>${escapeHtml(c.shortSha)}</code></div>
-              </button>
-            `).join('')}
-          </div>
-          <div id="history-preview"></div>
-        `;
+      const root = sheet.querySelector('#history-root');
+      let remoteCommits = [];
+      let remoteErr = '';
 
-        body.querySelectorAll('[data-commit]').forEach((btn) => {
-          btn.addEventListener('click', async () => {
-            const sha = btn.getAttribute('data-commit');
-            const previewEl = body.querySelector('#history-preview');
-            previewEl.innerHTML = `<p class="modal-text">Загрузка версии...</p>`;
-            try {
-              const oldData = await fetchFileContent(store.settings, file.path, sha);
-              const diff = simpleLineDiff(oldData.content, file.content);
-              previewEl.innerHTML = `
-                <div class="diff-header">
-                  <strong>Сравнение: выбранная версия → текущая</strong>
-                  <button type="button" class="btn btn-primary btn-sm" id="restore-version-btn">Восстановить эту версию</button>
-                </div>
-                <div class="diff-view">
-                  ${diff.map((line) => `<div class="diff-line is-${line.type}">${line.type === 'add' ? '+' : (line.type === 'del' ? '-' : ' ')} ${escapeHtml(line.text)}</div>`).join('')}
-                </div>
-              `;
-              previewEl.querySelector('#restore-version-btn').addEventListener('click', async () => {
-                await store.saveLocalEdit(file.path, oldData.content);
-                closeModal();
-                showToast('Версия восстановлена');
-                if (appState.activeFilePath === file.path && appState.activeEditorHandle) {
-                  appState.activeEditorHandle.setContent(oldData.content);
-                }
-                scheduleAutoPush();
-              });
-            } catch (err) {
-              previewEl.innerHTML = `<p class="modal-text text-danger">${escapeHtml(err.message)}</p>`;
-            }
-          });
-        });
-      } catch (err) {
-        body.innerHTML = `<p class="modal-text text-danger">${escapeHtml(err.message)}</p>`;
+      if (store.isGitHubConfigured() && navigator.onLine) {
+        try {
+          remoteCommits = await fetchFileHistory(store.settings, file.path);
+        } catch (err) {
+          remoteErr = err.message || 'Не удалось загрузить историю с GitHub';
+        }
+      } else if (!store.isGitHubConfigured()) {
+        remoteErr = 'GitHub не подключён — показаны локальные снимки на этом устройстве.';
+      } else {
+        remoteErr = 'Нет интернета — показаны локальные снимки на этом устройстве.';
       }
+
+      const renderDiffPanel = (oldContent, labelText) => {
+        const previewEl = root.querySelector('#history-preview');
+        const diff = simpleLineDiff(oldContent, file.content);
+        previewEl.innerHTML = `
+          <div class="diff-header">
+            <strong>${escapeHtml(labelText)} → текущая</strong>
+            <button type="button" class="btn btn-primary btn-sm" id="restore-version-btn">Восстановить</button>
+          </div>
+          <div class="diff-view">
+            ${diff.map((line) => `<div class="diff-line is-${line.type}">${line.type === 'add' ? '+' : (line.type === 'del' ? '-' : ' ')} ${escapeHtml(line.text)}</div>`).join('')}
+          </div>
+        `;
+        previewEl.querySelector('#restore-version-btn').addEventListener('click', async () => {
+          await store.saveLocalEdit(file.path, oldContent, 'restore');
+          closeModal();
+          showToast('Версия восстановлена');
+          if (appState.activeFilePath === file.path && appState.activeEditorHandle) {
+            appState.activeEditorHandle.setContent(oldContent);
+          }
+          scheduleAutoPush();
+        });
+      };
+
+      const localHtml = localSnaps.length ? `
+        <div class="settings-section-title" style="margin-bottom:6px">Локальные снимки (${localSnaps.length})</div>
+        <div class="history-list" style="margin-bottom:14px">
+          ${localSnaps.map((s, idx) => `
+            <button type="button" class="history-row" data-snap-idx="${idx}">
+              <div class="row-main">
+                <div class="row-title">${escapeHtml(s.reason === 'restore' ? 'Перед восстановлением' : (s.reason === 'before_delete' ? 'Перед удалением' : 'Автоснимок'))}</div>
+                <div class="row-sub">${escapeHtml(s.author || 'локально')} · ${escapeHtml(formatTime(s.createdAt))}</div>
+              </div>
+              <div class="row-meta">${countWords(s.content)} сл.</div>
+            </button>
+          `).join('')}
+        </div>
+      ` : '';
+
+      const remoteHtml = remoteCommits.length ? `
+        <div class="settings-section-title" style="margin-bottom:6px">Версии в приватном GitHub (${remoteCommits.length})</div>
+        <div class="history-list">
+          ${remoteCommits.map((c) => `
+            <button type="button" class="history-row" data-commit="${escapeHtml(c.sha)}">
+              <div class="row-main">
+                <div class="row-title">${escapeHtml(c.message)}</div>
+                <div class="row-sub">${escapeHtml(c.author)} · ${escapeHtml(formatTime(c.date))}</div>
+              </div>
+              <div class="row-meta"><code>${escapeHtml(c.shortSha)}</code></div>
+            </button>
+          `).join('')}
+        </div>
+      ` : (remoteErr ? `<p class="modal-text">${escapeHtml(remoteErr)}</p>` : '');
+
+      root.innerHTML = `${localHtml}${remoteHtml || (!localSnaps.length ? '<div class="empty-state"><p>Пока нет сохранённых версий.</p></div>' : '')}<div id="history-preview"></div>`;
+
+      root.querySelectorAll('[data-snap-idx]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const snap = localSnaps[Number(btn.getAttribute('data-snap-idx'))];
+          if (snap) renderDiffPanel(snap.content, `Снимок ${formatTime(snap.createdAt)}`);
+        });
+      });
+
+      root.querySelectorAll('[data-commit]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const sha = btn.getAttribute('data-commit');
+          const previewEl = root.querySelector('#history-preview');
+          previewEl.innerHTML = `<p class="modal-text">Загрузка версии...</p>`;
+          try {
+            const oldData = await fetchFileContent(store.settings, file.path, sha);
+            renderDiffPanel(oldData.content, `Коммит ${sha.slice(0, 7)}`);
+          } catch (err) {
+            previewEl.innerHTML = `<p class="modal-text text-danger">${escapeHtml(err.message)}</p>`;
+          }
+        });
+      });
     },
     true
   );
@@ -1833,6 +1855,10 @@ function openSettingsModal() {
           <input type="password" name="token" value="${escapeHtml(s.token)}" placeholder="github_pat_..." autocomplete="off">
         </label>
         <label class="check-field">
+          <input type="checkbox" name="appendOnlyBackup" ${s.appendOnlyBackup !== false ? 'checked' : ''}>
+          <span>Только автосохранение с версиями (не удалять файлы из резервного репо — переносить в 99_Archive)</span>
+        </label>
+        <label class="check-field">
           <input type="checkbox" name="autoSync" ${s.autoSync ? 'checked' : ''}>
           <span>Автоматически сохранять в GitHub через 3 сек после правки</span>
         </label>
@@ -1876,6 +1902,7 @@ function openSettingsModal() {
           branch: String(fd.get('branch') || 'main').trim() || 'main',
           authorName: String(fd.get('authorName') || '').trim(),
           token: String(fd.get('token') || '').trim(),
+          appendOnlyBackup: Boolean(form.querySelector('[name="appendOnlyBackup"]').checked),
           autoSync: Boolean(form.querySelector('[name="autoSync"]').checked)
         };
       };
@@ -1983,11 +2010,40 @@ async function boot() {
     triggerSync(false);
   }
 
+  // Flush any pending keystroke save immediately when closing tab, locking phone, or switching app
+  const flushPending = () => {
+    if (saveDebounceTimer) {
+      clearTimeout(saveDebounceTimer);
+      saveDebounceTimer = null;
+    }
+    if (pendingSaveTask) {
+      pendingSaveTask();
+    }
+  };
+
+  window.addEventListener('pagehide', flushPending);
+  window.addEventListener('beforeunload', flushPending);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') {
+      flushPending();
+    } else if (document.visibilityState === 'visible' && store.isGitHubConfigured() && navigator.onLine && store.getDirtyFiles().length > 0) {
+      triggerSync(false);
+    }
+  });
+
   window.addEventListener('online', () => {
     renderTopbar();
     if (store.isGitHubConfigured()) triggerSync(true);
   });
   window.addEventListener('offline', () => renderTopbar());
+
+  // Periodic background retry for any unsaved offline edits
+  if (retryInterval) clearInterval(retryInterval);
+  retryInterval = setInterval(() => {
+    if (store.isGitHubConfigured() && store.settings.autoSync && navigator.onLine && store.getDirtyFiles().length > 0) {
+      triggerSync(false);
+    }
+  }, 30000);
 
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && !elModalRoot.hidden) {
