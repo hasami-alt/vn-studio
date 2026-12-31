@@ -184,16 +184,34 @@ export async function syncWithGitHub(store, options = {}) {
   let conflicts = 0;
 
   // 1. Push dirty / deleted local files first
+  const appendOnly = settings.appendOnlyBackup !== false;
   const dirty = store.getDirtyFiles();
   for (const file of dirty) {
     if (file.conflict && !options.forceResolve) continue;
     try {
       if (file.deleted) {
-        if (file.baseSha) {
-          await deleteRemoteFile(settings, file);
+        if (appendOnly) {
+          // Append-only backup mode: NEVER delete from the private backup repo.
+          // Preserve a copy inside 99_Archive/ so history stays strictly intact.
+          if (file.baseSha) {
+            const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+            const baseName = file.path.split('/').pop();
+            const archivePath = `99_Archive/${stamp}_${baseName}`;
+            await pushFile(
+              settings,
+              { path: archivePath, content: file.content, baseSha: null },
+              `Archive ${file.path} -> ${archivePath}${settings.authorName ? ` (${settings.authorName})` : ''}`
+            );
+          }
+          await store.removeFileRecord(file.path);
+          pushed++;
+        } else {
+          if (file.baseSha) {
+            await deleteRemoteFile(settings, file);
+          }
+          await store.removeFileRecord(file.path);
+          pushed++;
         }
-        await store.removeFileRecord(file.path);
-        pushed++;
       } else {
         const res = await pushFile(settings, file);
         await store.putFileRecord({
@@ -271,9 +289,10 @@ export async function syncWithGitHub(store, options = {}) {
     }
   }
 
-  // 3. Remove clean local files that were deleted remotely (only if they were synced before)
+  // 3. Remove clean local files that were deleted remotely (snapshot first so nothing is lost)
   for (const local of store.getFilesList(false)) {
     if (local.baseSha && !local.dirty && !remoteMap.has(local.path)) {
+      await store.addSnapshot(local.path, local.content, 'remote', 'remote_removed').catch(() => {});
       await store.removeFileRecord(local.path);
     }
   }
