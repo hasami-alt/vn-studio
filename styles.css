@@ -2293,3 +2293,14 @@ code {
   width: 100%;
   height: 42px;
 }
+
+.staging-pill {
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: var(--warn-soft);
+  color: var(--warn);
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  flex-shrink: 0;
+}
