@@ -1,10 +1,13 @@
-// Offline-first IndexedDB storage for VN Studio.
+// Offline-first IndexedDB storage for VN Studio with local version snapshots & staging DB isolation.
 import { STARTER_FILES } from './demoData.js';
 
-const DB_NAME = 'vn-studio-db';
-const DB_VERSION = 1;
+export const IS_STAGING = /staging|preview/i.test(`${location.hostname}${location.pathname}`);
+const DB_NAME = IS_STAGING ? 'vn-studio-staging-db' : 'vn-studio-db';
+const DB_VERSION = 2;
 const FILES_STORE = 'files';
 const META_STORE = 'meta';
+const SNAPSHOTS_STORE = 'snapshots';
+const MAX_SNAPSHOTS_PER_FILE = 40;
 
 export const PROFILES = [
   { id: 'hsm', label: 'hsm', initial: 'H', color: 'hsm' },
@@ -12,14 +15,15 @@ export const PROFILES = [
 ];
 
 export const DEFAULT_SETTINGS = {
-  owner: '',
-  repo: '',
+  owner: 'hasami-alt',
+  repo: 'vn-studio-backup',
   branch: 'main',
   token: '',
   activeProfile: '',
   authorName: '',
   profileTokens: { hsm: '', tetwel: '' },
   profilePassHashes: { hsm: '', tetwel: '' },
+  appendOnlyBackup: true,
   autoSync: true,
   theme: 'light',
   lastSyncAt: null,
@@ -51,6 +55,10 @@ function openDB() {
       }
       if (!db.objectStoreNames.contains(META_STORE)) {
         db.createObjectStore(META_STORE, { keyPath: 'key' });
+      }
+      if (!db.objectStoreNames.contains(SNAPSHOTS_STORE)) {
+        const snapStore = db.createObjectStore(SNAPSHOTS_STORE, { keyPath: 'id' });
+        snapStore.createIndex('by_path', 'path', { unique: false });
       }
     };
     req.onsuccess = () => resolve(req.result);
@@ -87,6 +95,11 @@ class Store {
     this.db = await openDB();
     await this.loadAll();
 
+    // Ask browser for persistent storage so scripts aren't evicted under low disk space
+    if (navigator.storage && navigator.storage.persist) {
+      navigator.storage.persist().catch(() => {});
+    }
+
     // Preload clean starter workspace on first open, or migrate untouched old demo data
     const initialized = await this.getMeta('initialized');
     const schemaVersion = await this.getMeta('schemaVersion');
@@ -112,6 +125,53 @@ class Store {
       await this.setMeta('schemaVersion', 2);
     }
     this.emit('init');
+  }
+
+  async addSnapshot(path, content, author = '', reason = 'auto') {
+    if (!this.db || !path) return;
+    const list = await this.getSnapshots(path);
+    // Avoid duplicating identical consecutive snapshot
+    if (list.length > 0 && list[0].content === content) return;
+    const entry = {
+      id: `${path}::${Date.now()}::${Math.random().toString(36).slice(2, 6)}`,
+      path,
+      content,
+      author: author || this.settings.activeProfile || '',
+      reason,
+      createdAt: Date.now()
+    };
+    const tx = this.db.transaction(SNAPSHOTS_STORE, 'readwrite');
+    const s = tx.objectStore(SNAPSHOTS_STORE);
+    s.put(entry);
+    // Prune oldest beyond MAX_SNAPSHOTS_PER_FILE
+    if (list.length >= MAX_SNAPSHOTS_PER_FILE) {
+      for (const old of list.slice(MAX_SNAPSHOTS_PER_FILE - 1)) {
+        s.delete(old.id);
+      }
+    }
+    await txPromise(tx);
+  }
+
+  async getSnapshots(path) {
+    if (!this.db || !this.db.objectStoreNames.contains(SNAPSHOTS_STORE)) return [];
+    const tx = this.db.transaction(SNAPSHOTS_STORE, 'readonly');
+    const idx = tx.objectStore(SNAPSHOTS_STORE).index('by_path');
+    const req = idx.getAll(path);
+    const list = await new Promise((resolve, reject) => {
+      req.onsuccess = () => resolve(req.result || []);
+      req.onerror = () => reject(req.error);
+    });
+    return list.sort((a, b) => b.createdAt - a.createdAt);
+  }
+
+  async getTotalSnapshotCount() {
+    if (!this.db || !this.db.objectStoreNames.contains(SNAPSHOTS_STORE)) return 0;
+    const tx = this.db.transaction(SNAPSHOTS_STORE, 'readonly');
+    const req = tx.objectStore(SNAPSHOTS_STORE).count();
+    return new Promise((resolve) => {
+      req.onsuccess = () => resolve(req.result || 0);
+      req.onerror = () => resolve(0);
+    });
   }
 
   async resetToCleanWorkspace() {
@@ -273,8 +333,9 @@ class Store {
     this.emit('files');
   }
 
-  async saveLocalEdit(path, content) {
+  async saveLocalEdit(path, content, snapshotReason = 'edit') {
     const existing = this.files.get(path);
+    const now = Date.now();
     const record = {
       path,
       content,
@@ -283,16 +344,24 @@ class Store {
       isNew: existing ? Boolean(existing.isNew && !existing.baseSha) : true,
       deleted: false,
       conflict: existing ? existing.conflict : null,
-      updatedAt: Date.now(),
+      updatedAt: now,
       lastSyncedAt: existing ? existing.lastSyncedAt : null
     };
     await this.putFileRecord(record);
+    // Keep local offline recovery snapshot (throttled: every >= 20s or explicit reason)
+    if (snapshotReason !== 'edit' || !existing || (now - (existing.lastSnapAt || 0) >= 20000)) {
+      await this.addSnapshot(path, content, this.settings.activeProfile || '', snapshotReason).catch(() => {});
+      record.lastSnapAt = now;
+      this.files.set(path, record);
+    }
     return record;
   }
 
   async markDeleted(path) {
     const existing = this.files.get(path);
     if (!existing) return;
+    // Always preserve a snapshot before removing locally
+    await this.addSnapshot(path, existing.content, this.settings.activeProfile || '', 'before_delete').catch(() => {});
     if (!existing.baseSha || !this.isGitHubConfigured()) {
       await this.removeFileRecord(path);
       return;
